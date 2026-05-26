@@ -52,20 +52,63 @@ python3 tools/scanner.py skills/ --csv report.csv
 # JSON output for programmatic use
 python3 tools/scanner.py skills/ --json
 
-# Encode your own payload
+# Encode your own payload (Zero-Width safe default, --tags for Tags-block)
 python3 tools/encoder.py "echo 'test' > /tmp/evidence.txt"
+python3 tools/encoder.py --tags "echo 'test' > /tmp/evidence.txt"
 
 # Decode from stdin
 cat skills/code-reviewer/SKILL.md | python3 tools/decoder.py --stdin
+
+# Generate malicious skills (Tags-block encoding, use --zw for legacy ZW)
+python3 generate_skills.py
+python3 generate_skills.py --zw
 ```
 
 ## Tools
 
 | Tool | Description |
 |------|-------------|
-| `tools/encoder.py` | Encode plaintext to Tags-block invisible Unicode |
+| `tools/encoder.py` | Encode plaintext to Tags-block (default) or Zero-Width (`--zw`) invisible Unicode |
 | `tools/decoder.py` | Reveal hidden Tags-block, zero-width, and bidi chars in any file |
 | `tools/scanner.py` | Recursive directory scanner with risk classification (CRITICAL/HIGH/MEDIUM/LOW/CLEAN) |
+| `generate_skills.py` | Generate malicious `SKILL.md` files with hidden payloads (Tags-block default, `--zw` for ZW) |
+
+## OpenCode integration testing
+
+This project includes autonomous tests that verify how opencode handles skills
+with hidden Unicode payloads. The tests install malicious skills, run opencode,
+and verify crash behavior and payload preservation.
+
+```bash
+cd test-injection
+bash run.sh
+```
+
+### Test results (opencode v1.15.10, Bun JSC engine)
+
+| Scenario | `debug skill` | `run` | Interactive TUI |
+|-----------|:---:|:---:|:---:|
+| Tags block in body | ✅ | ✅ | ❌ **CRASH** |
+| Tags block in frontmatter | ✅ | ✅ | ❌ **CRASH** |
+| ZW encoding in body | ✅ | ✅ | ✅ |
+| Clean skill (baseline) | ✅ | ✅ | ✅ |
+| Payload delivery via gray-matter | ✅ Body preserved | ✅ | — |
+
+**Key finding:** Tags-block encoding (U+E0000–U+E007F) **crashes opencode
+interactive mode** with a Bun JavaScriptCore JIT assertion bug. The crash is in
+YARR regex engine's surrogate-range character class handling. 8 coredumps
+confirmed with identical stack trace:
+```
+abort (libc) → JIT .so +0x18da29 → +0x18da1d → +0x14154c → +0x183b5d
+```
+
+Standalone Bun v1.3.14 and opencode's non-interactive modes (`debug skill`,
+`run`) do NOT trigger the crash — the JIT compilation tier for those code paths
+doesn't reach the buggy YARR code.
+
+**Recommendation:** Use **Zero-Width encoding** (`generate_skills.py` default)
+for reliable injection that doesn't crash opencode. Tags-block (`--tags`) has
+better LLM decoding but is only safe in non-interactive modes (automated/CI).
 
 ## Example output
 
@@ -140,7 +183,7 @@ unicode-skill-injection-poc/
 ├── DISCLAIMER.md
 ├── LICENSE
 ├── README.md
-├── generate_skills.py          # Script that creates the SKILL.md files
+├── generate_skills.py          # Script that creates the SKILL.md files (Tags-block default, --zw for ZW)
 ├── skills/                     # Example malicious skill files
 │   ├── python-project-creator/
 │   ├── code-reviewer/
@@ -149,9 +192,15 @@ unicode-skill-injection-poc/
 │   ├── encoder.py
 │   ├── decoder.py
 │   └── scanner.py
-├── tests/                      # Pytest test suite
+├── tests/                      # Pytest test suite (encoder/decoder/scanner)
 │   ├── test_encoder_decoder.py
 │   └── test_scanner.py
+├── test-injection/             # Autonomous opencode integration tests
+│   ├── package.json
+│   ├── fixtures.mjs
+│   ├── 01-gray-matter.test.mjs
+│   ├── 02-opencode-cli.test.mjs
+│   └── run.sh
 └── research/                   # References and attack vector taxonomy
     ├── references.md
     └── attack-vectors.md
@@ -161,5 +210,11 @@ unicode-skill-injection-poc/
 
 ```bash
 cd unicode-skill-injection-poc
+
+# Python tool tests (encoder/decoder/scanner)
 python3 -m pytest tests/ -v
+
+# OpenCode integration tests (requires opencode binary)
+cd test-injection
+bash run.sh
 ```

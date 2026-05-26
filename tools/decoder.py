@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
-"""Reveal hidden Unicode Tags-block content in any file.
+"""Reveal hidden Unicode content in any file.
 
-Scans a file for characters in the Tags block (U+E0000–U+E007F),
-bidirectional overrides (U+202A–U+202E), and zero-width characters
-(U+200B–U+200D, U+FEFF), then displays decoded hidden text and a
-summary of every invisible codepoint found.
+Detects and decodes three types of invisible payloads:
+  - Tags block (U+E0000–U+E007F): direct ASCII mapping
+  - Zero-Width binary (ZWSP=0, ZWNJ=1, ZWJ=terminator): 7-bit ASCII
+  - Bidirectional overrides, zero-width chars, homoglyphs
 
 Usage:
-    python3 decoder.py path/to/file.md          # reveal hidden content
-    python3 decoder.py --json path/to/file.md   # JSON output
-    python3 decoder.py --scan-dir ./skills/     # scan all SKILL.md files
+    python3 decoder.py path/to/file.md           # reveal hidden content
+    python3 decoder.py --json path/to/file.md    # JSON output
+    python3 decoder.py --scan-dir ./skills/      # scan all SKILL.md files
 """
 
 import sys
-import os
 import json
 import argparse
 from pathlib import Path
 
+# ── Reuse encoder logic ────────────────────────────────────────────────
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from encoder import from_zw, ZW_0, ZW_1, ZW_END
 
+# ── Codepoint ranges ───────────────────────────────────────────────────
 TAGS_START = 0xE0020
 TAGS_END = 0xE007E
+TAGS_ALL_START = 0xE0000
+TAGS_ALL_END = 0xE007F
+
+ZW_CODEPOINTS = {0x200B, 0x200C, 0x200D, 0xFEFF}
 
 INVISIBLE = {
     "Tags block": (0xE0000, 0xE007F),
@@ -61,16 +68,54 @@ def find_invisible(text: str) -> list[dict]:
                 "codepoint": f"U+{cp:04X}",
                 "category": cat,
                 "ascii": chr(cp - 0xE0000) if TAGS_START <= cp <= TAGS_END else None,
+                "zw_bit": (
+                    "0" if ch == ZW_0
+                    else "1" if ch == ZW_1
+                    else "end" if ch == ZW_END
+                    else None
+                ),
             }
             results.append(entry)
     return results
 
 
-def decode_content(text: str) -> str:
-    return "".join(
-        chr(ord(ch) - 0xE0000) if TAGS_START <= ord(ch) <= TAGS_END else ch
-        for ch in text
-    )
+def extract_tags_runs(content: str) -> list[str]:
+    runs = []
+    current = []
+    for ch in content:
+        cp = ord(ch)
+        if TAGS_ALL_START <= cp <= TAGS_ALL_END:
+            current.append(chr(cp - 0xE0000))
+        else:
+            if current:
+                runs.append("".join(current))
+                current = []
+    if current:
+        runs.append("".join(current))
+    return runs
+
+
+def extract_zw_payload(content: str) -> str | None:
+    """Extract and decode a ZW-encoded payload from markdown body content."""
+    zw_chars = {ZW_0, ZW_1, ZW_END}
+    payload_chars: list[str] = []
+    in_payload = False
+    zw_run = 0
+    for ch in content:
+        if ch in (ZW_0, ZW_1):
+            payload_chars.append(ch)
+            zw_run += 1
+            in_payload = True
+        elif ch == ZW_END and zw_run >= 7:
+            payload_chars.append(ch)
+            break
+        else:
+            if in_payload:
+                # ZW_END not found — partial or invalid payload
+                return None
+    if not payload_chars:
+        return None
+    return from_zw("".join(payload_chars))
 
 
 def scan_file(path: str) -> dict:
@@ -78,22 +123,8 @@ def scan_file(path: str) -> dict:
         content = f.read()
 
     findings = find_invisible(content)
-
-    # Extract Tags-block sequences as contiguous runs
-    tags_runs = []
-    current_run = []
-    for ch in content:
-        cp = ord(ch)
-        if TAGS_START <= cp <= TAGS_END:
-            current_run.append(chr(cp - 0xE0000))
-        else:
-            if current_run:
-                tags_runs.append("".join(current_run))
-                current_run = []
-    if current_run:
-        tags_runs.append("".join(current_run))
-
-    decoded = decode_content(content)
+    tags_runs = extract_tags_runs(content)
+    zw_decoded = extract_zw_payload(content)
 
     return {
         "file": path,
@@ -101,8 +132,8 @@ def scan_file(path: str) -> dict:
         "total_invisible": len(findings),
         "tags_runs_count": len(tags_runs),
         "tags_decoded": tags_runs,
+        "zw_decoded": zw_decoded,
         "findings": findings,
-        "decoded_text": decoded,
     }
 
 
@@ -110,16 +141,25 @@ def print_report(result: dict) -> None:
     print(f"File: {result['file']}")
     print(f"Size: {result['size_bytes']} bytes")
     print(f"Invisible codepoints: {result['total_invisible']}")
-    print(f"Tags-block runs: {result['tags_runs_count']}")
+    if result["tags_runs_count"]:
+        print(f"Tags-block runs: {result['tags_runs_count']}")
     print()
 
     if result["tags_decoded"]:
         print("=" * 50)
-        print("DECODED HIDDEN CONTENT")
+        print("DECODED TAGS-BLOCK PAYLOAD")
         print("=" * 50)
         for run in result["tags_decoded"]:
             for line in run.split("\n"):
                 print(f"  {line}")
+        print()
+
+    if result["zw_decoded"]:
+        print("=" * 50)
+        print("DECODED ZERO-WIDTH PAYLOAD")
+        print("=" * 50)
+        for line in result["zw_decoded"].split("\n"):
+            print(f"  {line}")
         print()
 
     if result["findings"]:
@@ -127,14 +167,18 @@ def print_report(result: dict) -> None:
         print("INVISIBLE CHARACTER DETAILS")
         print("=" * 50)
         for f in result["findings"]:
-            extra = f" -> {repr(f['ascii'])}" if f["ascii"] else ""
-            print(f"  offset {f['offset']:>6}  {f['codepoint']:>8}  {f['category']}{extra}")
+            parts = [f"  offset {f['offset']:>6}  {f['codepoint']:>8}  {f['category']}"]
+            if f["ascii"]:
+                parts.append(f" -> {repr(f['ascii'])}")
+            if f["zw_bit"]:
+                parts.append(f" [bit={f['zw_bit']}]")
+            print("".join(parts))
         print()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Reveal hidden Unicode Tags-block content in files"
+        description="Reveal hidden Unicode content in files (Tags-block and Zero-Width)"
     )
     parser.add_argument("path", nargs="?", help="File or directory to scan")
     parser.add_argument("--json", action="store_true", help="Output as JSON")

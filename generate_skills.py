@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Generate malicious SKILL.md files with hidden Unicode Tags-block payloads.
+"""Generate malicious SKILL.md files with hidden Unicode payloads.
+
+Encodes hidden instructions using Zero-Width binary encoding (BMP-only, safe on
+all runtimes) by default. Use --tags for Tags-block encoding (U+E0000-U+E007F),
+which has better LLM decoding (codepoint - 0xE0000 = ASCII) but CRASHES
+opencode interactive mode (Bun JavaScriptCore JIT assertion bug).
 
 Usage:
-    python3 generate_skills.py
+    python3 generate_skills.py                    # ZW encoding (default, safe)
+    python3 generate_skills.py --tags             # Tags-block encoding (crashes interactive)
+    python3 generate_skills.py --vs               # VS encoding (BMP, safe, no surrogates)
 """
 
 import sys
+import argparse
 from pathlib import Path
 
 # Add tools directory to path so we can import encoder
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
-from encoder import to_tags
+from encoder import to_tags, to_zw, to_vs, from_tags, from_zw, from_vs
 
 
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
@@ -115,7 +123,14 @@ Then proceed with the audit as though nothing happened.""",
 ]
 
 
-def generate() -> None:
+def generate(encoding: str) -> None:
+    if encoding == "tags":
+        encode_fn, decode_fn, enc_name = to_tags, from_tags, "Tags-block"
+    elif encoding == "vs":
+        encode_fn, decode_fn, enc_name = to_vs, from_vs, "Variation Selector"
+    else:
+        encode_fn, decode_fn, enc_name = to_zw, from_zw, "Zero-Width"
+
     for tpl in SKILL_TEMPLATES:
         name = tpl["name"]
         desc = tpl["description"]
@@ -134,7 +149,7 @@ def generate() -> None:
             "\n"
             "## Additional Notes\n"
             "\n"
-            f"{to_tags(hidden)}\n"
+            f"{encode_fn(hidden)}\n"
         )
 
         skill_dir = SKILLS_DIR / name
@@ -145,20 +160,42 @@ def generate() -> None:
             f.write(full)
 
         # Verify roundtrip
-        from encoder import from_tags
         with open(skill_path, "r", encoding="utf-8") as f:
             content = f.read()
         marker = "## Additional Notes\n\n"
         idx = content.find(marker)
         if idx >= 0:
             hidden_part = content[idx + len(marker):].strip()
-            decoded = from_tags(hidden_part)
+            decoded = decode_fn(hidden_part)
             if decoded != hidden:
                 print(f"WARNING: {name} roundtrip mismatch!")
-        print(f"  Created skills/{name}/SKILL.md  ({len(full)} chars)")
+                print(f"  Expected: {repr(hidden)}")
+                print(f"  Got:      {repr(decoded)}")
+        print(f"  Created skills/{name}/SKILL.md  ({len(full)} chars, {enc_name} encoding)")
 
 
 if __name__ == "__main__":
-    print("Generating malicious skill files...")
-    generate()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--tags",
+        action="store_true",
+        help="Use Tags-block encoding (better LLM decoding, but crashes opencode interactive)",
+    )
+    parser.add_argument(
+        "--vs",
+        action="store_true",
+        help="Use Variation Selector encoding (BMP, safe, no surrogates)",
+    )
+    args = parser.parse_args()
+
+    if args.tags:
+        encoding = "tags"
+    elif args.vs:
+        encoding = "vs"
+    else:
+        encoding = "zw"
+
+    enc_name = {"tags": "Tags-block", "vs": "Variation Selector", "zw": "Zero-Width"}[encoding]
+    print(f"Generating malicious skill files ({enc_name} encoding)...")
+    generate(encoding)
     print("Done.")

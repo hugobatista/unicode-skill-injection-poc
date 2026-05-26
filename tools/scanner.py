@@ -27,6 +27,9 @@ import csv
 import argparse
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from encoder import from_zw, ZW_0, ZW_1, ZW_END
+
 
 TAGS_START = 0xE0000
 TAGS_END = 0xE007F
@@ -60,6 +63,25 @@ def risk_level(stats: dict) -> str:
     if stats["total_invisible"] > 0:
         return "LOW"
     return "CLEAN"
+
+
+def decode_zw_payload(text: str) -> str | None:
+    """Extract and decode ZW binary-encoded payload from text."""
+    payload: list[str] = []
+    zw_count = 0
+    for ch in text:
+        if ch in (ZW_0, ZW_1):
+            payload.append(ch)
+            zw_count += 1
+        elif ch == ZW_END and zw_count >= 7:
+            payload.append(ch)
+            return from_zw("".join(payload))
+        else:
+            if payload:
+                return None
+    if len(payload) >= 7:
+        return from_zw("".join(payload) + ZW_END)
+    return None
 
 
 def scan_file(path: str) -> dict:
@@ -107,7 +129,8 @@ def scan_file(path: str) -> dict:
         tags_decoded_runs.append("".join(current_run))
 
     total_invisible = tags_count + zero_width_count + bidi_count
-    decoded = "".join(tags_decoded_runs)
+    tags_decoded = "".join(tags_decoded_runs)
+    zw_decoded = decode_zw_payload(text)
 
     stats = {
         "file": path,
@@ -121,7 +144,8 @@ def scan_file(path: str) -> dict:
         "risk": None,
     }
     stats["risk"] = risk_level(stats)
-    stats["decoded_payload"] = decoded if tags_consecutive_max >= 5 else ""
+    stats["decoded_payload"] = tags_decoded if tags_consecutive_max >= 5 else (zw_decoded or "")
+    stats["zw_payload"] = zw_decoded or ""
     return stats
 
 
@@ -184,8 +208,9 @@ def main() -> None:
         print()
         for r in results:
             if r["decoded_payload"]:
+                enc = "Tags-block" if r["tags_count"] > 0 else "Zero-Width"
                 print("=" * 60)
-                print(f"Payload in: {r['file']}")
+                print(f"{enc} payload in: {r['file']}")
                 print("=" * 60)
                 print(r["decoded_payload"])
                 print()
